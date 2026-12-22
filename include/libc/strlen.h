@@ -7,9 +7,11 @@
  */
 #pragma once
 #include <bit>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <cwchar>
-#include <memory>
+#include <type_traits>
 
 /**
  * @brief strlen标量支持
@@ -17,160 +19,65 @@
  */
 namespace cppfastbox::libc::detail
 {
-    constexpr auto ad_mask = []() consteval noexcept
-    {
-        constexpr ::std::uint_least64_t mask64l{0x7efefefe'fefefeffu};
-        constexpr ::std::uint_least32_t mask32l{0x7efefeffu};
-        constexpr ::std::uint_least64_t mask64b{0xfffefefe'fefefe7eu};
-        constexpr ::std::uint_least32_t mask32b{0xfffefe7eu};
-        if constexpr(::std::endian::native == ::std::endian::little)
-        {
-            if constexpr(sizeof(::std::size_t) == 4) { return mask32l; }
-            else { return mask64l; }
-        }
-        else
-        {
-            if constexpr(sizeof(::std::size_t) == 4) { return mask32b; }
-            else { return mask64b; }
-        }
-    }();
-    constexpr auto eos_mask = []() consteval noexcept
-    {
-        constexpr ::std::uint_least64_t mask64l{0x81010101'01010100u};
-        constexpr ::std::uint_least32_t mask32l{0x81010100u};
-        constexpr ::std::uint_least64_t mask64b{0x00010101'01010181u};
-        constexpr ::std::uint_least32_t mask32b{0x00010181u};
-        if constexpr(::std::endian::native == ::std::endian::little)
-        {
-            if constexpr(sizeof(::std::size_t) == 4) { return mask32l; }
-            else { return mask64l; }
-        }
-        else
-        {
-            if constexpr(sizeof(::std::size_t) == 4) { return mask32b; }
-            else { return mask64b; }
-        }
-    }();
+    constexpr inline ::std::uintptr_t strlen_page_size{4096};
 
-    [[nodiscard]] inline ::std::size_t strlen_scalar(const char8_t* str) noexcept
-    {
-        auto* const copy = str;
-        auto* eos = reinterpret_cast<const ::std::size_t*>(str);
-        while(true)
-        {
-            auto val{*eos};
-            auto ad{val + ::cppfastbox::libc::detail::ad_mask};
-            val = ~val;
-            val ^= ad;
-            if(!(val & ::cppfastbox::libc::detail::eos_mask))
-            {
-                eos++;
-                continue;
-            }
-            // val中存在\0
-            val = *eos;
-            auto* ptr = reinterpret_cast<const char8_t*>(eos);
+    template <typename char_type>
+    constexpr inline bool strlen_char_type{
+        ::std::same_as<::std::remove_cv_t<char_type>, char> || ::std::same_as<::std::remove_cv_t<char_type>, signed char> ||
+        ::std::same_as<::std::remove_cv_t<char_type>, unsigned char> || ::std::same_as<::std::remove_cv_t<char_type>, char8_t> ||
+        ::std::same_as<::std::remove_cv_t<char_type>, char16_t> || ::std::same_as<::std::remove_cv_t<char_type>, char32_t> ||
+        ::std::same_as<::std::remove_cv_t<char_type>, wchar_t>};
 
-            if constexpr(::std::endian::native == ::std::endian::little)
-            {
-                if((val & 0x000000ffu) == 0) { return ptr - copy; }
-                if((val & 0x0000ff00u) == 0) { return ptr - copy + 1; }
-                if((val & 0x00ff0000u) == 0) { return ptr - copy + 2; }
-                if((val & 0xff000000u) == 0) { return ptr - copy + 3; }
-                if constexpr(sizeof(::std::size_t) == 8)
-                {
-                    if((val & 0x000000ff'00000000u) == 0) { return ptr - copy + 4; }
-                    if((val & 0x0000ff00'00000000u) == 0) { return ptr - copy + 5; }
-                    if((val & 0x00ff0000'00000000u) == 0) { return ptr - copy + 6; }
-                    if((val & 0xff000000'00000000u) == 0) { return ptr - copy + 7; }
-                }
-            }
-            else
-            {
-                if constexpr(sizeof(::std::size_t) == 8)
-                {
-                    if((val & 0xff000000'00000000u) == 0) { return ptr - copy; }
-                    if((val & 0x00ff0000'00000000u) == 0) { return ptr - copy + 1; }
-                    if((val & 0x0000ff00'00000000u) == 0) { return ptr - copy + 2; }
-                    if((val & 0x000000ff'00000000u) == 0) { return ptr - copy + 3; }
-                }
-                if((val & 0xff000000u) == 0) { return ptr - copy + sizeof(::std::size_t) == 8 ? 4 : 0; }
-                if((val & 0x00ff0000u) == 0) { return ptr - copy + sizeof(::std::size_t) == 8 ? 5 : 1; }
-                if((val & 0x0000ff00u) == 0) { return ptr - copy + sizeof(::std::size_t) == 8 ? 6 : 2; }
-                if((val & 0x000000ffu) == 0) { return ptr - copy + sizeof(::std::size_t) == 8 ? 7 : 3; }
-            }
-        }
+    template <typename char_type>
+    [[nodiscard]] inline bool strlen_load_crosses_page(const char_type* str, ::std::size_t load_size) noexcept
+    {
+        const auto offset{reinterpret_cast<::std::uintptr_t>(str) & (::cppfastbox::libc::detail::strlen_page_size - 1)};
+        return offset > ::cppfastbox::libc::detail::strlen_page_size - load_size;
     }
 
-    [[nodiscard]] inline ::std::size_t strlen_scalar(const char16_t* str) noexcept
+    template <typename char_type>
+    [[nodiscard]] inline ::std::size_t strlen_scan_until_load_safe(const char_type*& str, const char_type* copy, ::std::size_t load_size) noexcept
     {
-        auto* const copy = str;
-        auto* eos = reinterpret_cast<const ::std::size_t*>(str);
-        while(true)
+        while(::cppfastbox::libc::detail::strlen_load_crosses_page(str, load_size))
         {
-            auto val{*eos};
-            auto ad{val + ::cppfastbox::libc::detail::ad_mask};
-            val = ~val;
-            val ^= ad;
-            if(!(val & ::cppfastbox::libc::detail::eos_mask))
-            {
-                eos++;
-                continue;
-            }
-            // val中存在\0
-            val = *eos;
-            auto* ptr = reinterpret_cast<const char16_t*>(eos);
-
-            if constexpr(::std::endian::native == ::std::endian::little)
-            {
-                if((val & 0x0000'ffffu) == 0) { return ptr - copy; }
-                if((val & 0xffff'0000u) == 0) { return ptr - copy + 1; }
-                if constexpr(sizeof(::std::size_t) == 8)
-                {
-                    if((val & 0x0000'ffff'0000'0000u) == 0) { return ptr - copy + 2; }
-                    if((val & 0xffff'0000'0000'0000u) == 0) { return ptr - copy + 3; }
-                }
-            }
-            else
-            {
-                if constexpr(sizeof(::std::size_t) == 8)
-                {
-                    if((val & 0xffff'0000'0000'0000u) == 0) { return ptr - copy; }
-                    if((val & 0x0000'ffff'0000'0000u) == 0) { return ptr - copy + 1; }
-                }
-                if((val & 0xffff'0000u) == 0) { return ptr - copy + sizeof(::std::size_t) == 8 ? 2 : 0; }
-                if((val & 0x0000'ffffu) == 0) { return ptr - copy + sizeof(::std::size_t) == 8 ? 3 : 1; }
-            }
+            if(*str == char_type{}) { return static_cast<::std::size_t>(str - copy); }
+            ++str;
         }
+        return static_cast<::std::size_t>(-1);
     }
 
-    [[nodiscard]] inline ::std::size_t strlen_scalar(const char32_t* str) noexcept
+    template <typename char_type>
+    [[nodiscard]] inline ::std::size_t strlen_scalar(const char_type* str) noexcept
     {
-        auto* const copy = str;
-        if constexpr(sizeof(::std::size_t) == 4)
+        const auto* const copy = str;
+        if constexpr(sizeof(char_type) == 1 && ::std::endian::native == ::std::endian::little)
         {
-            while(*str++);
-            return str - copy - 1;
-        }
-        else
-        {
-            auto* eos = reinterpret_cast<const ::std::size_t*>(str);
+            constexpr ::std::size_t lo{~::std::size_t{} / 0xff};
+            constexpr ::std::size_t hi{lo << 7};
+
             while(true)
             {
-                auto val{*eos};
-                auto* ptr = reinterpret_cast<const char32_t*>(eos);
-                if constexpr(::std::endian::native == ::std::endian::little)
+                if(const auto guarded_result{
+                       ::cppfastbox::libc::detail::strlen_scan_until_load_safe(str, copy, sizeof(::std::size_t))};
+                   guarded_result != static_cast<::std::size_t>(-1))
                 {
-                    if(val << 32 == 0) { return ptr - copy; }
-                    if(val >> 32 == 0) { return ptr - copy + 1; }
+                    return guarded_result;
                 }
-                else
+
+                ::std::size_t word{};
+                ::std::memcpy(&word, str, sizeof(word));
+                const auto zero_mask{(word - lo) & ~word & hi};
+                if(zero_mask != 0)
                 {
-                    if(val >> 32 == 0) { return ptr - copy; }
-                    if(val << 32 == 0) { return ptr - copy + 1; }
+                    return static_cast<::std::size_t>(str - copy) + static_cast<::std::size_t>(::std::countr_zero(zero_mask) / 8);
                 }
-                eos++;
+                str += sizeof(::std::size_t);
             }
+        }
+        else
+        {
+            while(*str++);
+            return static_cast<::std::size_t>(str - copy - 1);
         }
     }
 }  // namespace cppfastbox::libc::detail
@@ -182,7 +89,7 @@ namespace cppfastbox::libc::detail
 namespace cppfastbox::libc::detail
 {
     constexpr inline auto support_strlen_simd{
-#ifdef __SSE2__
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
         true
 #else
         false
@@ -192,75 +99,47 @@ namespace cppfastbox::libc::detail
     template <typename char_type>
     [[nodiscard]] inline ::std::size_t strlen_simd(const char_type* str) noexcept
     {
-        const auto copy{str};
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+        const auto* const copy{str};
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
         while(true)
         {
-            using v64i8 [[__gnu__::__vector_size__(64)]] = char;
-            v64i8 vc{};
-            __builtin_memcpy(&vc, str, 64);
-            ::std::uint_least64_t result{};
-            if constexpr(sizeof(char_type) == 1)
-            {
-    #ifndef __clang__
-                result = __builtin_ia32_ptestnmb512(vc, vc, -1);  //< avx512bw
+#if defined(__AVX2__)
+            constexpr ::std::size_t vector_size{32};
     #else
-                result = __builtin_ia32_cmpb512_mask(vc & vc, v64i8{}, 0, -1);  //< avx512bw
+            constexpr ::std::size_t vector_size{16};
     #endif
-            }
-            else if constexpr(sizeof(char_type) == 2)
+            if(const auto guarded_result{::cppfastbox::libc::detail::strlen_scan_until_load_safe(str, copy, vector_size)};
+               guarded_result != static_cast<::std::size_t>(-1))
             {
-                using v32i16 [[__gnu__::__vector_size__(64)]] = short;
-    #ifndef __clang__
-                result = __builtin_ia32_ptestnmw512(::std::bit_cast<v32i16>(vc), ::std::bit_cast<v32i16>(vc), -1);  //< avx512bw
-    #else
-                result = __builtin_ia32_cmpb512_mask(::std::bit_cast<v32i16>(vc & vc), v32i16{}, 0, -1);  //< avx512bw
-    #endif
+                return guarded_result;
             }
-            else
-            {
-                using v16i32 [[__gnu__::__vector_size__(64)]] = int;
-    #ifndef __clang__
-                result = __builtin_ia32_ptestnmd512(::std::bit_cast<v16i32>(vc), ::std::bit_cast<v16i32>(vc), -1);  //< avx512f
-    #else
-                result = __builtin_ia32_cmpb512_mask(::std::bit_cast<v16i32>(vc & vc), v16i32{}, 0, -1);  //< avx512bw
-    #endif
-            }
-            // 没有结束符
-            if(result == 0)
-            {
-                str += 64 / sizeof(char_type);
-                continue;
-            }
-            // 有结束符
-            return str - copy + ::std::countr_zero(result);
-        }
-#elifdef __SSE2__
-        while(true)
-        {
-    #ifdef __AVX2__
-            constexpr auto vector_size{32zu};
-    #else
-            constexpr auto vector_size{16zu};
-    #endif
-            using vi [[__gnu__::__vector_size__(vector_size)]] =
-                ::std::conditional_t<::std::same_as<char_type, char8_t>, char, ::std::conditional_t<::std::same_as<char_type, char16_t>, short, int>>;
+            const auto offset{reinterpret_cast<::std::uintptr_t>(str) & (::cppfastbox::libc::detail::strlen_page_size - 1)};
+            auto safe_loads{(::cppfastbox::libc::detail::strlen_page_size - offset - vector_size) / vector_size + 1};
+
+            using lane_type = ::std::conditional_t<sizeof(char_type) == 1,
+                                                   signed char,
+                                                   ::std::conditional_t<sizeof(char_type) == 2, short, int>>;
+            using vi [[__gnu__::__vector_size__(vector_size)]] = lane_type;
             using vi8 [[__gnu__::__vector_size__(vector_size)]] = char;
-            vi vc{};
-            __builtin_memcpy(&vc, str, vector_size);  //< sse or avx
-            vc = vc == vi{};                          //< sse2 or avx2
-    #ifdef __AVX2__
-            unsigned int result{static_cast<unsigned int>(__builtin_ia32_pmovmskb256(::std::bit_cast<vi8>(vc)))};  //< avx2
-    #else
-            unsigned int result{static_cast<unsigned int>(__builtin_ia32_pmovmskb128(::std::bit_cast<vi8>(vc)))};  //< sse2
-    #endif
-            if(result == 0)
+            do
             {
+                vi vc{};
+                ::std::memcpy(&vc, str, vector_size);  //< sse or avx
+                vc = vc == vi{};                       //< sse2 or avx2
+#if defined(__AVX2__)
+                unsigned int result{static_cast<unsigned int>(__builtin_ia32_pmovmskb256(::std::bit_cast<vi8>(vc)))};  //< avx2
+    #else
+                unsigned int result{static_cast<unsigned int>(__builtin_ia32_pmovmskb128(::std::bit_cast<vi8>(vc)))};  //< sse2
+    #endif
+                if(result != 0)
+                {
+                    return static_cast<::std::size_t>(str - copy) + static_cast<::std::size_t>(::std::countr_zero(result) / sizeof(char_type));
+                }
                 str += vector_size / sizeof(char_type);
-                continue;
-            }
-            return str - copy + ::std::countr_zero(result) / sizeof(char_type);
+            } while(--safe_loads != 0);
         }
+#else
+        return ::cppfastbox::libc::detail::strlen_scalar(str);
 #endif
     }
 }  // namespace cppfastbox::libc::detail
@@ -268,21 +147,19 @@ namespace cppfastbox::libc::detail
 namespace cppfastbox::libc
 {
     template <typename char_type>
+    requires(::cppfastbox::libc::detail::strlen_char_type<char_type>)
     constexpr inline ::std::size_t strlen(const char_type* str) noexcept
     {
         if consteval
         {
             const auto copy{str};
             while(*str++);
-            return str - copy;
+            return static_cast<::std::size_t>(str - copy - 1);
         }
         else
         {
-            using pointer =
-                ::std::conditional_t<sizeof(char_type) == 1, const char8_t*, ::std::conditional_t<sizeof(char_type) == 2, const char16_t*, const char32_t*>>;
-            auto* ptr{reinterpret_cast<pointer>(str)};
-            if constexpr(::cppfastbox::libc::detail::support_strlen_simd) { return ::cppfastbox::libc::detail::strlen_simd(ptr); }
-            else { return ::cppfastbox::libc::detail::strlen_scalar(ptr); }
+            if constexpr(::cppfastbox::libc::detail::support_strlen_simd) { return ::cppfastbox::libc::detail::strlen_simd(str); }
+            else { return ::cppfastbox::libc::detail::strlen_scalar(str); }
         }
     }
 }  // namespace cppfastbox::libc
